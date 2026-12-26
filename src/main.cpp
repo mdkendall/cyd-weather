@@ -68,6 +68,7 @@ void dispInit();
 void dispTask(void *param);
 void dispValueWidget(TFT_eSprite *spr, const char *label, DataRecord *data, uint8_t dp);
 void wifiInit();
+void wifiTask(void *param);
 void mqttInit();
 void mqttTask(void *param);
 void mqttHandleMessage(char* topic, uint8_t* payload, unsigned int len);
@@ -86,15 +87,49 @@ void setup() {
 void loop() {
 }
 
-/* ----- WiFi ----- */
+/* ----- WiFi Task ----- */
+
+#define WIFI_CHECK_INTERVAL_MS 500
+#define WIFI_RETRY_INTERVAL_MS 30000
 
 void wifiInit() {
 
+    TaskHandle_t taskHandle;
+    xTaskCreatePinnedToCore(wifiTask, "WiFi", 4096, nullptr, 2, &taskHandle, 1);
+}
+
+void wifiTask(void *param) {
+
+    bool connected = false;
+
     Serial.printf("[WiFi] connecting to %s\n", WIFI_SSID);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
-    while (WiFi.status() != WL_CONNECTED) { delay(500); }
-    Serial.printf("[WiFi] connected with IP %s\n", WiFi.localIP().toString().c_str());
-    configTime(0, 0, "0.pool.ntp.org", "1.pool.ntp.org", "2.pool.ntp.org");
+    uint32_t lastAttempt = millis();
+
+    while (true) {
+
+        bool nowConnected = (WiFi.status() == WL_CONNECTED);
+
+        if (nowConnected && !connected) {
+            Serial.printf("[WiFi] connected with IP %s\n", WiFi.localIP().toString().c_str());
+            configTime(0, 0, "0.pool.ntp.org", "1.pool.ntp.org", "2.pool.ntp.org");
+        } else if (!nowConnected && connected) {
+            Serial.println("[WiFi] connection lost");
+            lastAttempt = millis();
+        }
+        connected = nowConnected;
+
+        /* The WiFi library retries by itself after some kinds of disconnection, but gives up after
+         * others, so if we are still not connected after a while then start again from scratch */
+        if (!connected && millis() - lastAttempt >= WIFI_RETRY_INTERVAL_MS) {
+            Serial.printf("[WiFi] reconnecting to %s\n", WIFI_SSID);
+            WiFi.disconnect();
+            WiFi.begin(WIFI_SSID, WIFI_PASS);
+            lastAttempt = millis();
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(WIFI_CHECK_INTERVAL_MS));
+    }
 }
 
 /* ----- MQTT Task ----- */
@@ -120,8 +155,8 @@ void mqttTask(void *param) {
 
     while (true) {
 
-        /* If not connected, try connecting */
-        if (!pubsubclient.connected() && (now = time(nullptr)) > connectRetryTime) {
+        /* If WiFi is up but MQTT is not connected, try connecting */
+        if (WiFi.status() == WL_CONNECTED && !pubsubclient.connected() && (now = time(nullptr)) > connectRetryTime) {
             connectRetryTime = now + MQTT_RETRY_INTERVAL;
             Serial.printf("[MQTT] connecting to %s\n", MQTT_BROKER);
             pubsubclient.setServer(MQTT_BROKER, MQTT_PORT);
